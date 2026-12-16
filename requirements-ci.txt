@@ -1,0 +1,5 @@
+# Preserve all runtime pins; TestClient needs the separately installed HTTP client.
+-r requirements.txt
+-c constraints-ci.txt
+starlette==0.45.3
+httpx==0.28.1

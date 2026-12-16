@@ -86,7 +86,7 @@ class QueueTests(unittest.TestCase):
         script=("import os,sys; from runtime_app.manager_queue import Queue; "
                 "q=Queue(sys.argv[1],clock=lambda:1000); "
                 "assert q.claim('qa','worker_qa'); os._exit(17)")
-        child=subprocess.run([sys.executable,"-c",script,str(self.path)])
+        child=subprocess.run([sys.executable,"-c",script,str(self.path)], timeout=15)
         self.assertEqual(child.returncode,17)
         self.q=Queue(self.path,clock=lambda:self.time)
         self.assertEqual(self.q.report("owner",True)["counts"]["running"],1)
