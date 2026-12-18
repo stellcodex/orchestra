@@ -5,3 +5,5 @@ state/routing_events.jsonl
 state/deferred_queue.json
 state/quota_state.json
 orchestrator/__pycache__/
+
+.venv-ci/
