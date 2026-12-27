@@ -28,7 +28,7 @@ class Tests(unittest.TestCase):
                 return r.json()
         self.client=Client(ASGITransport())
     def execute(self,p,r):
-        self.calls.append(r);return EvaluationReceipt("b"*64,128)
+        self.calls.append(r);return EvaluationReceipt("b"*64,128,"qwen-provider")
     def tick(self,**kw):
         args=dict(client=self.client,read_next_plan=lambda:Plan(**self.f.plan),
                   read_quota_envelope=self.f.quota,execute_one=self.execute,enabled=True)
