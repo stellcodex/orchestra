@@ -15,11 +15,11 @@ class Fixture:
 
 class Tests(unittest.TestCase):
     def setUp(self):
-        self.f=Fixture();self.client=Client(self.f);self.plan=Plan("step-1","a"*64,"foundation");self.evals=[];self.nonces=[]
+        self.f=Fixture();self.client=Client(self.f);self.plan=Plan("step-1","a"*64,"specialist","qwen-provider");self.evals=[];self.nonces=[]
     def quota(self,n):
         self.nonces.append(n);return {"payload":"synthetic","signature":"synthetic"}
     def execute(self,p,r):
-        self.evals.append((p,r));return EvaluationReceipt("c"*64,123)
+        self.evals.append((p,r));return EvaluationReceipt("c"*64,123,"qwen-provider")
     def tick(self,**kwargs):
         opts=dict(client=self.client,read_next_plan=lambda:self.plan,read_quota_envelope=self.quota,execute_one=self.execute,enabled=True);opts.update(kwargs)
         return run_due(**opts)
@@ -62,12 +62,30 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.tick(read_quota_envelope=q)["status"],"blocked")
         self.assertEqual(self.names(),["challenge","reserve","challenge","abort"])
     def test_bad_usage_stays_uncertain(self):
-        self.assertEqual(self.tick(execute_one=lambda *_:EvaluationReceipt("a"*64,4097))["reason"],"EVALUATION_UNVERIFIED")
+        self.assertEqual(self.tick(execute_one=lambda *_:EvaluationReceipt("a"*64,4097,"qwen-provider"))["reason"],"EVALUATION_UNVERIFIED")
         self.assertTrue(self.f.actions[-1][1]["uncertain"])
     def test_malformed_begin_stays_uncertain(self):
         self.f.bad["begin"]={"status":"other"}
         self.assertEqual(self.tick()["status"],"blocked");self.assertEqual(self.evals,[])
         self.assertTrue(self.f.actions[-1][1]["uncertain"])
+    def test_kind_mismatch_no_finish(self):
+        self.assertEqual(self.tick(execute_one=lambda *_:EvaluationReceipt("a"*64,0,"foundation-local-smoke"))["reason"],"EVIDENCE_KIND_MISMATCH")
+        self.assertNotIn("finish",self.names())
+    def test_local_requires_ack_before_dispatch(self):
+        self.plan=Plan("foundation.provenance","a"*64,"foundation","foundation-local-smoke")
+        self.assertEqual(self.tick()["reason"],"LOCAL_ACK_REQUIRED")
+        self.assertEqual(self.names(),[])
+    def test_local_zero_receipt_and_verified_ack(self):
+        self.plan=Plan("foundation.provenance","a"*64,"foundation","foundation-local-smoke")
+        result=self.tick(execute_one=lambda *_:EvaluationReceipt("c"*64,0,"foundation-local-smoke"),
+                         after_finish=lambda *_:{"status":"progress_recorded","certified":False})
+        self.assertEqual(result["status"],"progress_recorded")
+        self.assertEqual(self.f.actions[-1][1]["actual_tokens"],0)
+    def test_local_invalid_ack_blocks(self):
+        self.plan=Plan("foundation.provenance","a"*64,"foundation","foundation-local-smoke")
+        result=self.tick(execute_one=lambda *_:EvaluationReceipt("c"*64,0,"foundation-local-smoke"),
+                         after_finish=lambda *_:{"status":"progress_recorded","certified":True})
+        self.assertEqual(result["reason"],"RECONCILIATION_REQUIRED")
     def test_private_tls_rejects_invalid_urls(self):
         for u in ("http://example.invalid/api/v1/internal/academy","https://a:b@example.invalid/api/v1/internal/academy",
                   "https://example.invalid/api/v1/internal/academy?x=1","https://example.invalid/other"):

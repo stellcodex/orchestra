@@ -12,7 +12,10 @@ from urllib.request import Request, build_opener, HTTPSHandler, HTTPRedirectHand
 from urllib.error import HTTPError
 from typing import Callable
 
-ACTIONS=frozenset(("challenge","reserve","begin","finish","abort"))
+ACTIONS=frozenset(("challenge","reserve","begin","finish","abort","local_authorize","local_ack"))
+LOCAL="foundation-local-smoke"
+PROVIDER="qwen-provider"
+STAGE_KIND={"foundation":LOCAL,"specialist":PROVIDER}
 HEX32=re.compile(r"^[a-f0-9]{32}$")
 HEX64=re.compile(r"^[a-f0-9]{64}$")
 ID=re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
@@ -98,21 +101,25 @@ class Plan:
     step_id:str
     checkpoint_digest:str
     stage:str
+    execution_kind:str
     def wire(self):
         require(isinstance(self.step_id,str) and ID.fullmatch(self.step_id)
                 and isinstance(self.checkpoint_digest,str) and HEX64.fullmatch(self.checkpoint_digest)
-                and self.stage in ("foundation","specialist"),"INVALID_PLAN")
-        return dict(step_id=self.step_id,checkpoint_digest=self.checkpoint_digest,stage=self.stage)
+                and isinstance(self.stage,str) and self.stage in STAGE_KIND
+                and self.execution_kind==STAGE_KIND[self.stage],"INVALID_PLAN")
+        return dict(step_id=self.step_id,checkpoint_digest=self.checkpoint_digest,stage=self.stage,execution_kind=self.execution_kind)
 
 
 @dataclass(frozen=True)
 class EvaluationReceipt:
     evidence_sha256:str
     actual_tokens:int
+    execution_kind:str
     def wire(self):
         require(isinstance(self.evidence_sha256,str) and HEX64.fullmatch(self.evidence_sha256)
-                and type(self.actual_tokens) is int and 0<self.actual_tokens<=4096,"EVALUATION_UNVERIFIED")
-        return dict(evidence_sha256=self.evidence_sha256,actual_tokens=self.actual_tokens)
+                and type(self.actual_tokens) is int and ((self.execution_kind==LOCAL and self.actual_tokens==0)
+                or (self.execution_kind==PROVIDER and 0<self.actual_tokens<=4096)),"EVALUATION_UNVERIFIED")
+        return dict(evidence_sha256=self.evidence_sha256,actual_tokens=self.actual_tokens,execution_kind=self.execution_kind)
 
 
 class Client:
@@ -133,16 +140,28 @@ class Client:
     def begin(self,plan,rid,nonce,envelope):
         row=self.response("begin",dict(plan=plan.wire(),reservation=rid,nonce=nonce,quota_envelope=envelope),("status",))
         require(row["status"]=="inflight","BRIDGE_RESPONSE_INVALID")
-    def finish(self,rid,receipt):
-        row=self.response("finish",dict(reservation=rid,**receipt.wire()),("status",))
+    def finish(self,plan,rid,receipt):
+        require(plan.execution_kind==receipt.execution_kind,"EVIDENCE_KIND_MISMATCH")
+        row=self.response("finish",dict(plan=plan.wire(),reservation=rid,**receipt.wire()),("status",))
         require(row["status"]=="assessment_pending","BRIDGE_RESPONSE_INVALID")
+    def local_authorize(self,plan,rid,identity):
+        require(plan.execution_kind==LOCAL,"EVIDENCE_KIND_MISMATCH")
+        row=self.response("local_authorize",dict(plan=plan.wire(),reservation=rid,identity=identity),("status","reservation"))
+        require(row=={"status":"inflight","reservation":rid},"BRIDGE_RESPONSE_INVALID")
+    def local_ack(self,plan,rid,identity,evidence_sha256):
+        require(plan.execution_kind==LOCAL and isinstance(evidence_sha256,str) and HEX64.fullmatch(evidence_sha256),
+                "EVIDENCE_KIND_MISMATCH")
+        row=self.response("local_ack",dict(plan=plan.wire(),reservation=rid,identity=identity,
+                                           evidence_sha256=evidence_sha256),("status","reservation","evidence_sha256"))
+        require(row=={"status":"assessment_pending","reservation":rid,"evidence_sha256":evidence_sha256},
+                "ACK_UNVERIFIED")
     def abort(self,rid,uncertain):
         row=self.response("abort",dict(reservation=rid,uncertain=uncertain),("status",))
         require(row["status"]=="recorded","BRIDGE_RESPONSE_INVALID")
 
 
 def run_due(*,client:Client,read_next_plan:Callable,read_quota_envelope:Callable,
-            execute_one:Callable,enabled=False):
+            execute_one:Callable,after_finish:Callable|None=None,enabled=False):
     """Execute at most ONE reviewed evaluation per external scheduler tick.
     The backend independently owns admission, quota signature and reservation.
     No auto-loop, no direct DB, no model API key, no fallback or auto-retry.
@@ -153,9 +172,11 @@ def run_due(*,client:Client,read_next_plan:Callable,read_quota_envelope:Callable
     rid=None
     reservation_attempted=False
     begin_attempted=False
+    finish_attempted=False
     try:
         p=read_next_plan()
         require(type(p) is Plan,"PLAN_UNAVAILABLE");p.wire()
+        require(p.execution_kind!=LOCAL or callable(after_finish),"LOCAL_ACK_REQUIRED")
         n=client.challenge(p,"reserve")
         e=read_quota_envelope(n)
         reservation_attempted=True
@@ -173,7 +194,17 @@ def run_due(*,client:Client,read_next_plan:Callable,read_quota_envelope:Callable
             raise
         receipt=execute_one(p,rid)
         require(type(receipt) is EvaluationReceipt,"EVALUATION_UNVERIFIED")
-        client.finish(rid,receipt)
+        require(p.execution_kind==receipt.execution_kind,"EVIDENCE_KIND_MISMATCH")
+        receipt.wire()
+        finish_attempted=True
+        client.finish(p,rid,receipt)
+        if p.execution_kind==LOCAL:
+            # If the response or the local commit is interrupted, reconcile
+            # from actual durable ack only, not by replaying inference.
+            accepted=after_finish(p,rid,receipt)
+            require(type(accepted) is dict and accepted.get("status")=="progress_recorded"
+                    and accepted.get("certified") is False,"ACK_UNVERIFIED")
+            return {"status":"progress_recorded","reservation":rid}
         return {"status":"assessment_pending","reservation":rid}
     except Exception as exc:
         code=safe_code(getattr(exc,"code",None))
@@ -181,6 +212,9 @@ def run_due(*,client:Client,read_next_plan:Callable,read_quota_envelope:Callable
             # The server may have committed a reservation; never blindly replay.
             return {"status":"blocked","reason":"RECONCILIATION_REQUIRED"}
         if rid is not None:
+            # A possibly committed finish can be looked up by the local
+            # reconciliation path. An uncommitted finish is conservatively
+            # marked unknown; no automatic resend or new invocation.
             try:client.abort(rid,begin_attempted)
             except Exception:return {"status":"blocked","reason":"RECONCILIATION_REQUIRED"}
-        return {"status":"blocked","reason":code}
+        return {"status":"blocked","reason":"RECONCILIATION_REQUIRED" if finish_attempted and p.execution_kind==LOCAL else code}
